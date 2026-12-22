@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "devin-plugin-lint"
+version = "0.1.0"
+description = "Lint and auto-migrate Claude Code plugins and SKILL.md files for Devin CLI compatibility"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Brian Ward", email = "brian.g.ward@gmail.com"}]
+
+[project.scripts]
+devin-plugin-lint = "devin_plugin_lint.cli:main"
+
+[project.optional-dependencies]
+test = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
