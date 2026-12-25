@@ -200,6 +200,17 @@ def test_missing_explicit_path_is_an_error(tmp_path, capsys):
     assert result["scanned_files"] == 0
 
 
+def test_double_dash_treats_flag_like_filename_as_literal(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    Path("--fix").write_text("$CLAUDE_PLUGIN_ROOT\n", encoding="utf-8")
+    original = b"\xef\xbb\xbfA skill body.\n"
+    Path("SKILL.md").write_bytes(original)
+
+    assert main(["--", "--fix"]) == 0
+    assert capsys.readouterr().out.startswith("--fix:1: [DPL005/warning/MANUAL]")
+    assert Path("SKILL.md").read_bytes() == original
+
+
 def test_discovery_prunes_below_root_and_deduplicates_overlapping_inputs(tmp_path, capsys):
     plugin = tmp_path / "build" / "my-plugin"
     skills = plugin / "skills"

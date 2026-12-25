@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -263,14 +264,22 @@ def build_parser() -> argparse.ArgumentParser:
         prog="devin-plugin-lint",
         description="Lint plugin files and optionally fix SKILL.md files for Devin CLI compatibility",
     )
-    p.add_argument("paths", nargs="*", type=Path, default=[Path(".")], help="Files or plugin directories to lint")
+    p.add_argument("paths", nargs="*", type=Path, help="Files or plugin directories to lint")
     p.add_argument("--fix", action="store_true", help="Auto-fix leading BOMs and simple YAML quoting issues in SKILL.md")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    literal_paths = []
+    if "--" in argv:
+        separator = argv.index("--")
+        argv, literal_paths = argv[:separator], argv[separator + 1 :]
     args = build_parser().parse_intermixed_args(argv)
+    args.paths.extend(Path(path) for path in literal_paths)
+    if not args.paths:
+        args.paths = [Path(".")]
     initial = _scan_paths(args.paths, apply_fix=args.fix)
     result = _scan_paths(args.paths) if args.fix else initial
     if args.fix:
