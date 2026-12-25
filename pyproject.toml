@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "devin-plugin-lint"
 version = "0.1.0"
-description = "Lint and auto-migrate Claude Code plugins and SKILL.md files for Devin CLI compatibility"
+description = "Lint plugin files and optionally fix SKILL.md files for Devin CLI compatibility"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
