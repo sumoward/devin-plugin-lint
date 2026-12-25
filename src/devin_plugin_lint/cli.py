@@ -1,27 +1,26 @@
-"""Lint and auto-migrate Claude Code plugins / SKILL.md files for Devin CLI compatibility.
-
-Addresses the two most common silent-skip failure modes when porting Claude Code
-plugins to Devin CLI (e.g., zerotechdebt/ffflow#17 and #18):
-1. Strict YAML frontmatter parsing in SKILL.md (unquoted ': ' inside scalar values
-   such as `description: Foo: bar` causes Devin CLI to silently skip the skill).
-2. Unset `${CLAUDE_PLUGIN_ROOT}` references in SKILL.md, hooks, or `.mcp.json`
-   files that work in Claude Code but resolve empty in Devin CLI.
-"""
+"""Lint plugins and SKILL.md files for Devin CLI compatibility."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-import sys
+import stat
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-FRONTMATTER_RE = re.compile(r"\A(?:\ufeff)?---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
+FRONTMATTER_START_RE = re.compile(r"\A\ufeff?---(?=[ \t\r\n]|\Z)")
+FRONTMATTER_OPEN_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n")
+FRONTMATTER_CLOSE_RE = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
 KV_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(.+?)[ \t]*$")
 CLAUDE_ROOT_RE = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b")
-UNQUOTED_COLON_RE = re.compile(r":(?:\s|$)")
+UNQUOTED_COLON_RE = re.compile(r":(?:[ \t]|$)")
+INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+JSON_NAMES = {".mcp.json", "plugin.json", "hooks.json"}
+SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
 
 
 @dataclass
@@ -34,25 +33,19 @@ class Finding:
     fixable: bool = False
 
 
-def _is_quoted(value: str) -> bool:
-    if len(value) >= 2 and ((value[0] == '"' and value[-1] == '"') or (value[0] == "'" and value[-1] == "'")):
-        return True
-    if value in ("|", ">", "|-", ">-", "|+", ">+"):
-        return True
-    if value.startswith("[") or value.startswith("{"):
-        return True
-    return False
+@dataclass
+class ScanResult:
+    findings: list[Finding]
+    fixed_files: list[str]
+    scanned_files: int
 
 
-def _yaml_double_quote(value: str) -> str:
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-    return f'"{escaped}"'
+def _operational_error(path: Path, message: str) -> Finding:
+    return Finding(str(path), 1, "DPL000", "error", message)
 
 
-def lint_skill_markdown(path: Path, apply_fix: bool = False) -> tuple[list[Finding], bool]:
+def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[Finding], str]:
     findings: list[Finding] = []
-    text = path.read_text(encoding="utf-8", errors="replace")
-    modified = False
 
     if text.startswith("\ufeff"):
         findings.append(
@@ -61,103 +54,95 @@ def lint_skill_markdown(path: Path, apply_fix: bool = False) -> tuple[list[Findi
                 line=1,
                 code="DPL001",
                 severity="error",
-                message="UTF-8 BOM before '---' frontmatter breaks strict skill parsers",
+                message="Leading UTF-8 BOM can interfere with strict skill parsers",
                 fixable=True,
             )
         )
         if apply_fix:
-            text = text.lstrip("\ufeff")
-            modified = True
+            text = text[1:]
 
-    match = FRONTMATTER_RE.match(text)
-    if not match:
+    if not FRONTMATTER_START_RE.match(text):
+        return findings, text
+
+    opening = FRONTMATTER_OPEN_RE.match(text)
+    closing = FRONTMATTER_CLOSE_RE.search(text, opening.end()) if opening else None
+    if not opening or not closing:
         findings.append(
             Finding(
                 file=str(path),
                 line=1,
                 code="DPL002",
                 severity="error",
-                message="Missing or malformed YAML frontmatter ('---' delimiters)",
+                message="Malformed YAML frontmatter (expected opening and closing '---' delimiters)",
                 fixable=False,
             )
         )
-    else:
-        fm_body = match.group(1)
-        fm_lines = fm_body.splitlines()
-        new_fm_lines = list(fm_lines)
-        seen_keys: set[str] = set()
+        return findings, text
 
-        for idx, line in enumerate(fm_lines):
-            lineno = idx + 2
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#") or line.startswith((" ", "\t")):
-                continue
-            kv = KV_LINE_RE.match(line)
-            if not kv:
-                continue
-            key, val = kv.group(1), kv.group(2)
-            seen_keys.add(key)
-            if not _is_quoted(val) and UNQUOTED_COLON_RE.search(val):
-                findings.append(
-                    Finding(
-                        file=str(path),
-                        line=lineno,
-                        code="DPL003",
-                        severity="error",
-                        message=f"Unquoted ': ' in YAML frontmatter '{key}:' causes Devin CLI to silently skip this skill",
-                        fixable=True,
-                    )
-                )
-                if apply_fix:
-                    new_fm_lines[idx] = f"{key}: {_yaml_double_quote(val)}"
-                    modified = True
-
-        for required in ("name", "description"):
-            if required not in seen_keys:
-                findings.append(
-                    Finding(
-                        file=str(path),
-                        line=1,
-                        code="DPL004",
-                        severity="warning",
-                        message=f"Missing recommended frontmatter key '{required}'",
-                        fixable=False,
-                    )
-                )
-
-        if apply_fix and new_fm_lines != fm_lines:
-            eol = "\r\n" if "\r\n" in text else "\n"
-            rebuilt_fm = eol.join(new_fm_lines)
-            text = text[: match.start(1)] + rebuilt_fm + text[match.end(1) :]
-
-    # Scan full file for ${CLAUDE_PLUGIN_ROOT}
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        if CLAUDE_ROOT_RE.search(line):
+    fm_lines = text[opening.end() : closing.start()].split("\n")
+    seen_keys: set[str] = set()
+    for idx, line in enumerate(fm_lines):
+        kv = KV_LINE_RE.fullmatch(line.removesuffix("\r"))
+        if not kv:
+            continue
+        key, value = kv.groups()
+        if not value.strip() or value.startswith("#"):
+            continue
+        seen_keys.add(key)
+        if value.startswith(('"', "'", "[", "{", "|", ">", "&", "*", "!")):
+            continue
+        comment = INLINE_COMMENT_RE.search(value)
+        scalar = value[: comment.start()] if comment else value
+        if UNQUOTED_COLON_RE.search(scalar):
             findings.append(
                 Finding(
                     file=str(path),
-                    line=lineno,
-                    code="DPL005",
+                    line=idx + 2,
+                    code="DPL003",
                     severity="error",
-                    message="Uses $CLAUDE_PLUGIN_ROOT / ${CLAUDE_PLUGIN_ROOT}, which is unset in Devin CLI",
+                    message=f"Unquoted ': ' in YAML frontmatter '{key}:' can prevent Devin CLI from loading this skill",
                     fixable=True,
                 )
             )
+            if apply_fix:
+                start = kv.start(2)
+                fm_lines[idx] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
 
-    if apply_fix and CLAUDE_ROOT_RE.search(text):
-        text = CLAUDE_ROOT_RE.sub("${DEVIN_PLUGIN_ROOT:-.}", text)
-        modified = True
+    for required in ("name", "description"):
+        if required not in seen_keys:
+            findings.append(
+                Finding(
+                    file=str(path),
+                    line=1,
+                    code="DPL004",
+                    severity="warning",
+                    message=f"Missing recommended frontmatter key '{required}'",
+                )
+            )
+    return findings, text[: opening.end()] + "\n".join(fm_lines) + text[closing.start() :]
 
-    if apply_fix and modified:
-        path.write_text(text, encoding="utf-8")
 
-    return findings, modified
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"{value} is not a JSON value")
 
 
-def lint_generic_text(path: Path, apply_fix: bool = False) -> tuple[list[Finding], bool]:
+def _lint_file(path: Path, apply_fix: bool) -> tuple[list[Finding], bool]:
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return [_operational_error(path, f"Cannot read UTF-8 file: {exc}")], False
+
     findings: list[Finding] = []
-    text = path.read_text(encoding="utf-8", errors="replace")
-    modified = False
+    updated = text
+    if path.name.upper() == "SKILL.MD":
+        findings, updated = _lint_skill_markdown(path, text, apply_fix)
+    elif path.name in JSON_NAMES:
+        try:
+            json.loads(text, parse_constant=_reject_json_constant)
+        except json.JSONDecodeError as exc:
+            findings.append(Finding(str(path), exc.lineno, "DPL006", "error", f"Invalid JSON: {exc.msg}"))
+        except (ValueError, RecursionError) as exc:
+            findings.append(Finding(str(path), 1, "DPL006", "error", f"Cannot parse JSON: {exc}"))
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         if CLAUDE_ROOT_RE.search(line):
@@ -166,95 +151,158 @@ def lint_generic_text(path: Path, apply_fix: bool = False) -> tuple[list[Finding
                     file=str(path),
                     line=lineno,
                     code="DPL005",
-                    severity="error",
-                    message="Uses $CLAUDE_PLUGIN_ROOT / ${CLAUDE_PLUGIN_ROOT}, which is unset in Devin CLI",
-                    fixable=True,
+                    severity="warning",
+                    message=(
+                        "Review whether $CLAUDE_PLUGIN_ROOT / ${CLAUDE_PLUGIN_ROOT} is in a supported Devin CLI "
+                        "context (hooks or braced references in Claude-layout .mcp.json); it may be unset elsewhere"
+                    ),
                 )
             )
 
-    if apply_fix and CLAUDE_ROOT_RE.search(text):
-        text = CLAUDE_ROOT_RE.sub("${DEVIN_PLUGIN_ROOT:-.}", text)
-        path.write_text(text, encoding="utf-8")
-        modified = True
-
-    return findings, modified
-
-
-def iter_target_files(paths: Iterable[Path]) -> list[Path]:
-    targets: list[Path] = []
-    skip_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
-    for root in paths:
-        if root.is_file():
-            targets.append(root)
-            continue
-        if not root.is_dir():
-            continue
-        for p in sorted(root.rglob("*")):
-            if any(part in skip_dirs for part in p.parts):
-                continue
-            if not p.is_file():
-                continue
-            if p.name.upper() == "SKILL.MD" or p.name in (".mcp.json", "plugin.json", "hooks.json"):
-                targets.append(p)
-    return targets
+    if updated == text:
+        return findings, False
+    try:
+        _atomic_write(path, updated)
+    except OSError as exc:
+        findings.append(_operational_error(path, f"Cannot write fix: {exc}"))
+        return findings, False
+    return findings, True
 
 
-def lint_paths(paths: Iterable[Path], apply_fix: bool = False) -> tuple[list[Finding], list[str]]:
-    all_findings: list[Finding] = []
-    fixed_files: list[str] = []
-    for path in iter_target_files(paths):
-        if path.name.upper() == "SKILL.MD":
-            findings, changed = lint_skill_markdown(path, apply_fix=apply_fix)
+def _atomic_write(path: Path, text: str) -> None:
+    mode = path.lstat().st_mode
+    if not stat.S_ISREG(mode):
+        raise OSError("Refusing to replace a non-regular file")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(text.encode("utf-8"))
+        temporary.chmod(mode & 0o777)
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _target_files(paths: Iterable[Path]) -> tuple[list[Path], list[Finding]]:
+    targets: dict[Path, Path] = {}
+    findings: list[Finding] = []
+
+    def add_file(path: Path) -> None:
+        try:
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            findings.append(_operational_error(path, f"Cannot resolve path: {exc}"))
         else:
-            findings, changed = lint_generic_text(path, apply_fix=apply_fix)
+            targets[resolved] = min(path, targets.get(resolved, path))
+
+    def walk_error(exc: OSError) -> None:
+        findings.append(_operational_error(Path(exc.filename or "."), f"Cannot scan directory: {exc}"))
+
+    for root in paths:
+        try:
+            mode = root.lstat().st_mode
+        except OSError as exc:
+            findings.append(_operational_error(root, f"Cannot access path: {exc}"))
+            continue
+        if stat.S_ISREG(mode):
+            add_file(root)
+            continue
+        if stat.S_ISLNK(mode):
+            findings.append(_operational_error(root, "Refusing to follow an explicit symlink"))
+            continue
+        if not stat.S_ISDIR(mode):
+            findings.append(_operational_error(root, "Expected a regular file or directory"))
+            continue
+        for directory, dirs, files in os.walk(root, onerror=walk_error, followlinks=False):
+            parent = Path(directory)
+            keep = []
+            for name in sorted(dirs):
+                if name in SKIP_DIRS:
+                    continue
+                try:
+                    if not (parent / name).is_symlink():
+                        keep.append(name)
+                except OSError as exc:
+                    findings.append(_operational_error(parent / name, f"Cannot inspect directory: {exc}"))
+            dirs[:] = keep
+            for name in sorted(files):
+                if name.upper() != "SKILL.MD" and name not in JSON_NAMES:
+                    continue
+                path = parent / name
+                try:
+                    if not stat.S_ISREG(path.lstat().st_mode):
+                        continue
+                except OSError as exc:
+                    findings.append(_operational_error(path, f"Cannot inspect file: {exc}"))
+                    continue
+                add_file(path)
+    return sorted(targets.values()), findings
+
+
+def _scan_paths(paths: Iterable[Path], apply_fix: bool = False) -> ScanResult:
+    targets, all_findings = _target_files(paths)
+    fixed_files: list[str] = []
+    for path in targets:
+        findings, changed = _lint_file(path, apply_fix)
         all_findings.extend(findings)
         if changed:
             fixed_files.append(str(path))
-    return all_findings, fixed_files
+    return ScanResult(all_findings, fixed_files, len(targets))
+
+
+def lint_paths(paths: Iterable[Path], apply_fix: bool = False) -> tuple[list[Finding], list[str]]:
+    result = _scan_paths(paths, apply_fix)
+    return result.findings, result.fixed_files
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="devin-plugin-lint",
-        description="Lint and auto-migrate Claude Code plugins & SKILL.md files for Devin CLI compatibility",
+        description="Lint plugin files and optionally fix SKILL.md files for Devin CLI compatibility",
     )
     p.add_argument("paths", nargs="*", type=Path, default=[Path(".")], help="Files or plugin directories to lint")
-    p.add_argument("--fix", action="store_true", help="Auto-fix YAML quoting, BOM, and ${CLAUDE_PLUGIN_ROOT} issues")
+    p.add_argument("--fix", action="store_true", help="Auto-fix leading BOMs and simple YAML quoting issues in SKILL.md")
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit machine-readable JSON output")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    findings, fixed = lint_paths(args.paths, apply_fix=args.fix)
-    errors = [f for f in findings if f.severity == "error"]
+    args = build_parser().parse_intermixed_args(argv)
+    initial = _scan_paths(args.paths, apply_fix=args.fix)
+    result = _scan_paths(args.paths) if args.fix else initial
+    if args.fix:
+        result.findings.extend(
+            f for f in initial.findings if f.code == "DPL000" and f not in result.findings
+        )
+    error_count = sum(f.severity == "error" for f in result.findings)
 
     if args.as_json:
         print(
             json.dumps(
                 {
-                    "findings": [asdict(f) for f in findings],
-                    "fixed_files": fixed,
-                    "error_count": len(errors),
+                    "findings": [asdict(f) for f in result.findings],
+                    "fixed_files": initial.fixed_files,
+                    "error_count": error_count,
+                    "scanned_files": result.scanned_files,
                 },
                 indent=2,
             )
         )
     else:
-        if not findings:
+        if not result.findings and not result.scanned_files:
+            print("OK: 0 target files scanned.")
+        elif not result.findings:
             print("OK: no Devin CLI plugin compatibility issues found.")
         else:
-            for f in findings:
+            for f in result.findings:
                 tag = "FIXABLE" if f.fixable else "MANUAL"
                 print(f"{f.file}:{f.line}: [{f.code}/{f.severity}/{tag}] {f.message}")
-            if fixed:
-                print(f"\nAuto-fixed {len(fixed)} file(s): {', '.join(fixed)}")
-
-    if args.fix:
-        # Re-check after fixing to report remaining unfixed errors.
-        remaining, _ = lint_paths(args.paths, apply_fix=False)
-        return 1 if any(f.severity == "error" for f in remaining) else 0
-    return 1 if errors else 0
+        if initial.fixed_files:
+            print(f"\nAuto-fixed {len(initial.fixed_files)} file(s): {', '.join(initial.fixed_files)}")
+    return 1 if error_count else 0
 
 
 if __name__ == "__main__":

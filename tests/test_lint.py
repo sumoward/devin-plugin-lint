@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from devin_plugin_lint.cli import lint_paths, main
 
@@ -44,8 +49,8 @@ def test_detects_and_fixes_claude_plugin_root_and_bom(tmp_path: Path):
     rc = main(["--fix", str(tmp_path)])
     assert rc == 0
     assert not skill.read_text(encoding="utf-8").startswith("\ufeff")
-    assert "${DEVIN_PLUGIN_ROOT:-.}" in skill.read_text(encoding="utf-8")
-    assert "${DEVIN_PLUGIN_ROOT:-.}" in mcp.read_text(encoding="utf-8")
+    assert "${CLAUDE_PLUGIN_ROOT}" in skill.read_text(encoding="utf-8")
+    assert "${CLAUDE_PLUGIN_ROOT}" in mcp.read_text(encoding="utf-8")
 
 
 def test_json_output_and_clean_skill(tmp_path: Path, capsys):
@@ -59,3 +64,248 @@ def test_json_output_and_clean_skill(tmp_path: Path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["error_count"] == 0
     assert payload["findings"] == []
+
+
+def test_claude_root_is_advisory_and_never_rewritten(tmp_path, capsys):
+    hooks = tmp_path / "hooks.json"
+    original = '{"command": "$CLAUDE_PLUGIN_ROOT/bin/run ${CLAUDE_PLUGIN_ROOT}/config"}\r\n'
+    hooks.write_bytes(original.encode("utf-8"))
+
+    assert main(["--fix", "--json", str(hooks)]) == 0
+    result = json.loads(capsys.readouterr().out)
+    finding, = result["findings"]
+    assert (finding["code"], finding["severity"], finding["fixable"]) == ("DPL005", "warning", False)
+    assert "hooks" in finding["message"]
+    assert "Claude-layout .mcp.json" in finding["message"]
+    assert "unset" in finding["message"]
+    assert result["error_count"] == 0
+    assert result["fixed_files"] == []
+    assert hooks.read_bytes() == original.encode("utf-8")
+
+
+@pytest.mark.parametrize("description", ['"Foo: bar" # note: saved', "'Foo: bar' # note: saved", "Foo # note: saved"])
+def test_ignores_colons_in_quoted_scalars_and_inline_comments(tmp_path, description):
+    skill = tmp_path / "SKILL.md"
+    original = f"---\nname: demo\ndescription: {description}\n---\n"
+    skill.write_text(original, encoding="utf-8")
+
+    assert lint_paths([skill], apply_fix=True) == ([], [])
+    assert skill.read_text(encoding="utf-8") == original
+
+
+def test_fix_preserves_inline_comment_and_exact_line_endings(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    original = b"\xef\xbb\xbf---\r\nname: demo\r\ndescription: Foo: bar\t # note: saved\r\n---\r\nBody.\nLast line."
+    skill.write_bytes(original)
+
+    assert main(["--fix", str(skill)]) == 0
+    assert skill.read_bytes() == original[3:].replace(b"Foo: bar", b'"Foo: bar"')
+    assert lint_paths([skill], apply_fix=True) == ([], [])
+
+
+def test_invalid_utf8_is_an_operational_error_and_is_not_written(tmp_path, capsys):
+    skill = tmp_path / "SKILL.md"
+    original = b"\xef\xbb\xbf---\nname: demo\ndescription: Foo: bar\n---\n\xff\n"
+    skill.write_bytes(original)
+
+    assert main(["--fix", "--json", str(skill)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    finding, = result["findings"]
+    assert (finding["code"], finding["severity"], finding["fixable"]) == ("DPL000", "error", False)
+    assert result["error_count"] == 1
+    assert result["scanned_files"] == 1
+    assert result["fixed_files"] == []
+    assert skill.read_bytes() == original
+
+
+def test_reports_unreadable_file_and_continues_scanning(tmp_path, monkeypatch, capsys):
+    blocked = tmp_path / "SKILL.md"
+    blocked.write_bytes(b"")
+    hooks = tmp_path / "hooks.json"
+    hooks.write_bytes(b"{\n")
+    read_bytes = Path.read_bytes
+
+    def read_with_permission_error(path):
+        if path == blocked:
+            raise PermissionError("denied for test")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_with_permission_error)
+
+    assert main(["--json", str(tmp_path)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["scanned_files"] == 2
+    assert [(f["file"], f["code"]) for f in result["findings"]] == [
+        (str(blocked), "DPL000"),
+        (str(hooks), "DPL006"),
+    ]
+
+
+def test_failed_atomic_replace_leaves_original_and_cleans_temporary_file(tmp_path, monkeypatch, capsys):
+    skill = tmp_path / "SKILL.md"
+    original = b"\xef\xbb\xbfA skill body.\n"
+    skill.write_bytes(original)
+
+    def fail_replace(source, destination):
+        assert source.parent == destination.parent == tmp_path
+        assert source.read_bytes() == b"A skill body.\n"
+        raise PermissionError("denied for test")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    assert main(["--fix", "--json", str(skill)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert {f["code"] for f in result["findings"]} == {"DPL000", "DPL001"}
+    assert result["error_count"] == 2
+    assert result["fixed_files"] == []
+    assert list(tmp_path.iterdir()) == [skill]
+    assert skill.read_bytes() == original
+
+
+def test_recursive_scan_skips_symlinks_and_explicit_fix_refuses_them(tmp_path, capsys):
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    skill = shared / "SKILL.md"
+    original = b"\xef\xbb\xbfA shared skill body.\n"
+    skill.write_bytes(original)
+    file_link = plugin / "SKILL.md"
+    dir_link = plugin / "linked-skills"
+    try:
+        file_link.symlink_to(skill)
+        dir_link.symlink_to(shared, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Cannot create symlinks on this host: {exc}")
+
+    assert main(["--fix", "--json", str(plugin)]) == 0
+    assert json.loads(capsys.readouterr().out)["scanned_files"] == 0
+    assert main(["--fix", "--json", str(file_link), str(dir_link)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert [f["code"] for f in result["findings"]] == ["DPL000", "DPL000"]
+    assert result["scanned_files"] == 0
+    assert result["fixed_files"] == []
+    assert file_link.is_symlink()
+    assert dir_link.is_symlink()
+    assert skill.read_bytes() == original
+
+
+def test_missing_explicit_path_is_an_error(tmp_path, capsys):
+    missing = tmp_path / "missing"
+
+    assert main(["--json", str(missing)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    finding, = result["findings"]
+    assert (finding["file"], finding["code"], finding["severity"]) == (str(missing), "DPL000", "error")
+    assert result["scanned_files"] == 0
+
+
+def test_discovery_prunes_below_root_and_deduplicates_overlapping_inputs(tmp_path, capsys):
+    plugin = tmp_path / "build" / "my-plugin"
+    skills = plugin / "skills"
+    skills.mkdir(parents=True)
+    skill = skills / "skill.md"
+    skill.write_text("---\nname: demo\ndescription: Foo: bar\n---\n", encoding="utf-8")
+    (plugin / ".mcp.json").write_text("{\n", encoding="utf-8")
+    generated = plugin / "build"
+    generated.mkdir()
+    (generated / "SKILL.md").write_text("---\n", encoding="utf-8")
+
+    assert main([str(skills), "--json", str(skill), str(plugin)]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["scanned_files"] == 2
+    assert [f["code"] for f in result["findings"]] == ["DPL006", "DPL003"]
+
+
+def test_body_only_skill_is_allowed(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("A skill body.\n\n---\nA horizontal rule above.\n", encoding="utf-8")
+
+    assert lint_paths([skill]) == ([], [])
+
+
+def test_empty_frontmatter_only_warns_about_recommended_keys(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_bytes(b"---\n---")
+
+    findings, _ = lint_paths([skill])
+    assert [(f.code, f.severity) for f in findings] == [("DPL004", "warning"), ("DPL004", "warning")]
+
+
+@pytest.mark.parametrize("opener", ["---", "\ufeff---"])
+def test_unclosed_frontmatter_is_an_error(tmp_path, opener):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"{opener}\nname: demo\n  ---\n", encoding="utf-8")
+
+    findings, _ = lint_paths([skill])
+    assert [f.code for f in findings if f.code == "DPL002"] == ["DPL002"]
+
+
+@pytest.mark.parametrize("name", [".mcp.json", "plugin.json", "hooks.json"])
+def test_reports_json_syntax_errors_for_recognized_filenames(tmp_path, name):
+    config = tmp_path / name
+    original = b'{\n  "broken": ,\n}\n'
+    config.write_bytes(original)
+
+    findings, fixed = lint_paths([config], apply_fix=True)
+    finding, = findings
+    assert (finding.code, finding.line, finding.severity, finding.fixable) == ("DPL006", 2, "error", False)
+    assert fixed == []
+    assert config.read_bytes() == original
+
+
+def test_rejects_non_json_number_literals(tmp_path):
+    config = tmp_path / "plugin.json"
+    config.write_text('{"value": NaN}', encoding="utf-8")
+
+    findings, _ = lint_paths([config])
+    assert [f.code for f in findings] == ["DPL006"]
+
+
+def test_fix_json_reports_only_remaining_findings_and_modified_files(tmp_path, capsys):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("\ufeff---\nname: demo\ndescription: Foo: bar\n---\n", encoding="utf-8")
+    config = tmp_path / "plugin.json"
+    config.write_text("{", encoding="utf-8")
+
+    assert main([str(skill), "--fix", str(config), "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["error_count"] == 1
+    assert result["scanned_files"] == 2
+    assert result["fixed_files"] == [str(skill)]
+    assert [f["code"] for f in result["findings"]] == ["DPL006"]
+    assert main([str(skill), "--fix", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "findings": [], "error_count": 0, "fixed_files": [], "scanned_files": 1,
+    }
+
+
+def test_successful_fix_reports_no_remaining_errors_in_text(tmp_path, capsys):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("\ufeffA skill body.\n", encoding="utf-8")
+
+    assert main(["--fix", str(skill)]) == 0
+    output = capsys.readouterr().out
+    assert "OK: no Devin CLI plugin compatibility issues found." in output
+    assert "DPL001" not in output
+    assert f"Auto-fixed 1 file(s): {skill}" in output
+
+
+def test_package_module_cli():
+    result = subprocess.run([sys.executable, "-m", "devin_plugin_lint", "--help"], capture_output=True, text=True)
+
+    assert result.returncode == 0
+    assert "usage: devin-plugin-lint" in result.stdout
+    assert "--fix" in result.stdout
+
+
+def test_empty_scan_reports_zero_target_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "README.md").write_text("Not a directory-scan target.", encoding="utf-8")
+
+    assert main([]) == 0
+    assert capsys.readouterr().out == "OK: 0 target files scanned.\n"
+    assert main(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "findings": [], "error_count": 0, "fixed_files": [], "scanned_files": 0,
+    }
