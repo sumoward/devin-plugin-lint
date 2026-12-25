@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Iterable
 
 FRONTMATTER_START_RE = re.compile(r"\A\ufeff?---(?=[ \t\r\n]|\Z)")
-FRONTMATTER_OPEN_RE = re.compile(r"\A\ufeff?---[ \t]*\r?\n")
-FRONTMATTER_CLOSE_RE = re.compile(r"^---[ \t]*(?:\r?\n|\Z)", re.MULTILINE)
+FRONTMATTER_OPEN_RE = re.compile(r"\A\ufeff?---[ \t]*(?:\r\n?|\n)")
+FRONTMATTER_CLOSE_RE = re.compile(r"(?<=[\r\n])---[ \t]*(?:\r\n?|\n|\Z)")
+LINE_END_RE = re.compile(r"(\r\n?|\n)")
 KV_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(.+?)[ \t]*$")
 CLAUDE_ROOT_RE = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b")
 UNQUOTED_COLON_RE = re.compile(r":(?:[ \t]|$)")
@@ -80,10 +81,11 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
         )
         return findings, text
 
-    fm_lines = text[opening.end() : closing.start()].split("\n")
+    fm_parts = LINE_END_RE.split(text[opening.end() : closing.start()])
     seen_keys: set[str] = set()
-    for idx, line in enumerate(fm_lines):
-        kv = KV_LINE_RE.fullmatch(line.removesuffix("\r"))
+    for idx in range(0, len(fm_parts), 2):
+        line = fm_parts[idx]
+        kv = KV_LINE_RE.fullmatch(line)
         if not kv:
             continue
         key, value = kv.groups()
@@ -98,7 +100,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             findings.append(
                 Finding(
                     file=str(path),
-                    line=idx + 2,
+                    line=idx // 2 + 2,
                     code="DPL003",
                     severity="error",
                     message=f"Unquoted ': ' in YAML frontmatter '{key}:' can prevent Devin CLI from loading this skill",
@@ -107,7 +109,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             )
             if apply_fix:
                 start = kv.start(2)
-                fm_lines[idx] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
+                fm_parts[idx] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
 
     for required in ("name", "description"):
         if required not in seen_keys:
@@ -120,7 +122,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
                     message=f"Missing recommended frontmatter key '{required}'",
                 )
             )
-    return findings, text[: opening.end()] + "\n".join(fm_lines) + text[closing.start() :]
+    return findings, text[: opening.end()] + "".join(fm_parts) + text[closing.start() :]
 
 
 def _reject_json_constant(value: str) -> None:

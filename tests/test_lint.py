@@ -103,6 +103,20 @@ def test_fix_preserves_inline_comment_and_exact_line_endings(tmp_path):
     assert lint_paths([skill], apply_fix=True) == ([], [])
 
 
+def test_checks_and_fixes_cr_only_frontmatter_without_changing_line_endings(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    original = b"---\rname: demo\rdescription: Foo: bar # note\r---\rBody.\r"
+    valid = original.replace(b"Foo: bar", b'"Foo: bar"')
+    skill.write_bytes(valid)
+    assert lint_paths([skill]) == ([], [])
+
+    skill.write_bytes(original)
+    findings, _ = lint_paths([skill])
+    assert [(f.code, f.line) for f in findings] == [("DPL003", 3)]
+    assert main(["--fix", str(skill)]) == 0
+    assert skill.read_bytes() == valid
+
+
 def test_invalid_utf8_is_an_operational_error_and_is_not_written(tmp_path, capsys):
     skill = tmp_path / "SKILL.md"
     original = b"\xef\xbb\xbf---\nname: demo\ndescription: Foo: bar\n---\n\xff\n"
