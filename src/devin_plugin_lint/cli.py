@@ -28,6 +28,7 @@ TRAILING_RE = re.compile(r"[ \t]*(?:#.*)?")
 BLOCK_HEADER_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
 RESERVED_START_RE = re.compile(r"[`@%,\]}]|[-?:](?:[ \t]|$)|[&*](?:[ \t*&]|$)")
 NESTED_OPEN_RE = re.compile(r"""[ \t]*(?:-[ \t]+)?(?:[A-Za-z_][\w.-]*[ \t]*:[ \t]+)?(?=["'\[{])""")
+PLAIN_OPEN_RE = re.compile(r"""([ \t]*)(-[ \t]+)?([^ \t#"'\[{&!-][^:]*?:(?=[ \t]|$)[ \t]*)?(.*)""")
 NON_STRING_VALUE_RE = re.compile(r"[ \t]*(?:-(?:[ \t]|$)|[^ \t\"'|>\[{][^#]*?:(?:[ \t]|$))")
 JSON_NAMES = {".mcp.json", "plugin.json", "hooks.json"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
@@ -121,6 +122,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
     first_line = len(LINE_END_RE.findall(text[: opening.end()])) + 1
     seen_keys: set[str] = set()
     skip_to = 0
+    text_indent = None  # Lines indented further than this belong to a plain or block scalar.
 
     def report(number: int, message: str, fixable: bool) -> None:
         findings.append(Finding(str(path), first_line + number, "DPL003", "error", message, fixable))
@@ -128,6 +130,8 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
     for number, line in enumerate(lines):
         if number < skip_to:
             continue
+        if text_indent is not None and line.strip() and len(line) - len(line.lstrip(" \t")) <= text_indent:
+            text_indent = None
         empty = EMPTY_KEY_RE.fullmatch(line)
         if empty:
             key = empty.group(1)
@@ -141,15 +145,26 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             continue
         kv = KV_LINE_RE.fullmatch(line)
         if not kv:
+            if text_indent is not None:
+                continue
             nested_value = NESTED_OPEN_RE.match(line)
             if nested_value:
                 rest = "\n".join([line[nested_value.end() :], *lines[number + 1 :]])
                 skip_to = number + rest[: _enclosed_length(rest) or 0].count("\n") + 1
+                continue
+            indent, dash, key, value = PLAIN_OPEN_RE.fullmatch(line).groups()
+            if value and not value.startswith(("#", "&", "!")):
+                if key:
+                    text_indent = len(indent) + len(dash or "")
+                else:
+                    text_indent = len(indent) if dash else len(indent) - 1
             continue
         key, value = kv.groups()
         if not value.strip() or value.startswith("#"):
             continue
         seen_keys.add(key)
+        if not value.startswith(('"', "'", "[", "{")):
+            text_indent = 0
         comment = INLINE_COMMENT_RE.search(value)
         scalar = value[: comment.start()] if comment else value
         unreadable = f"YAML cannot read frontmatter '{key}:' as written, so Devin CLI may not load this skill"
@@ -169,10 +184,6 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             fixable = value[0] in "[{" and not spanned and not _continuation(lines, number + 1)
             report(number, unreadable, fixable)
         elif value.startswith(("|", ">")) and BLOCK_HEADER_RE.fullmatch(value):
-            block = number + 1
-            while block < len(lines) and (not lines[block].strip() or lines[block].startswith((" ", "\t"))):
-                block += 1
-            skip_to = block
             continue
         else:
             reserved = RESERVED_START_RE.match(value) or value.startswith(("|", ">"))

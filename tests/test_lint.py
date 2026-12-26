@@ -463,3 +463,22 @@ def test_fix_keeps_hashes_inside_quoted_items(tmp_path, value, comment):
 
     assert main(["--fix", str(skill)]) == 0
     assert f"description: {json.dumps(value)}{comment}\n" in skill.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'description: hello\n  "quoted\nother: a: b\nlast: x"',
+        'description:\n  hello\n  "quoted\nother: a: b\nlast: x"',
+        'description: d\nmeta:\n  k: |\n    "open\nother: a: b\nlast: x"',
+        'description: d\nmeta:\n  k: hello\n    "open\nother: a: b\nlast: x"',
+        'description: d\nmeta:\n  - >-\n    "open\nother: a: b\nlast: x"',
+    ],
+)
+def test_quote_inside_scalar_text_does_not_hide_later_errors(tmp_path, body):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"---\nname: demo\n{body}\n---\n", encoding="utf-8")
+
+    findings, _ = lint_paths([skill])
+    lines = body.split("\n")
+    assert ("DPL003", lines.index("other: a: b") + 3) in [(f.code, f.line) for f in findings]
