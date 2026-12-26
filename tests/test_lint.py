@@ -423,3 +423,29 @@ def test_checks_frontmatter_after_leading_blank_lines(tmp_path):
     assert [(f.code, f.line) for f in findings] == [("DPL003", 5)]
     assert main(["--fix", str(skill)]) == 0
     assert skill.read_text(encoding="utf-8") == '\n  \n---\nname: demo\ndescription: "Foo: bar"\n---\n'
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'description:\n  "starts here\nnote: see: this"',
+        'description: d\nmeta:\n  "starts here\nnote: see: this"',
+        'description: d\nmeta:\n  key: "starts here\nnote: see: this"',
+        'description: d\nmeta:\n  - "starts here\nnote: see: this"',
+    ],
+)
+def test_fix_leaves_quoted_values_opened_on_indented_lines_alone(tmp_path, body):
+    skill = tmp_path / "SKILL.md"
+    original = f"---\nname: demo\n{body}\n---\n".encode("utf-8")
+    skill.write_bytes(original)
+
+    assert lint_paths([skill], apply_fix=True) == ([], [])
+    assert skill.read_bytes() == original
+
+
+def test_quote_inside_block_scalar_does_not_hide_later_errors(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text('---\nname: demo\ndescription: |\n  "open\nother: a: b\nlast: x"\n---\n', encoding="utf-8")
+
+    findings, _ = lint_paths([skill])
+    assert [(f.code, f.line) for f in findings] == [("DPL003", 5)]

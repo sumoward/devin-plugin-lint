@@ -27,6 +27,7 @@ FLOW_TOKEN_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[ \t\n]#[^\n]*|[
 TRAILING_RE = re.compile(r"[ \t]*(?:#.*)?")
 BLOCK_HEADER_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
 RESERVED_START_RE = re.compile(r"[`@%,\]}]|[-?:](?:[ \t]|$)|[&*](?:[ \t*&]|$)")
+NESTED_OPEN_RE = re.compile(r"""[ \t]*(?:-[ \t]+)?(?:[A-Za-z_][\w.-]*[ \t]*:[ \t]+)?(?=["'\[{])""")
 NON_STRING_VALUE_RE = re.compile(r"[ \t]*(?:-(?:[ \t]|$)|[^ \t\"'|>\[{][^#]*?:(?:[ \t]|$))")
 JSON_NAMES = {".mcp.json", "plugin.json", "hooks.json"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
@@ -140,6 +141,10 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             continue
         kv = KV_LINE_RE.fullmatch(line)
         if not kv:
+            nested_value = NESTED_OPEN_RE.match(line)
+            if nested_value:
+                rest = "\n".join([line[nested_value.end() :], *lines[number + 1 :]])
+                skip_to = number + rest[: _enclosed_length(rest) or 0].count("\n") + 1
             continue
         key, value = kv.groups()
         if not value.strip() or value.startswith("#"):
@@ -163,6 +168,10 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
                 continue
             report(number, unreadable, value[0] in "[{" and not spanned)
         elif value.startswith(("|", ">")) and BLOCK_HEADER_RE.fullmatch(value):
+            block = number + 1
+            while block < len(lines) and (not lines[block].strip() or lines[block].startswith((" ", "\t"))):
+                block += 1
+            skip_to = block
             continue
         else:
             reserved = RESERVED_START_RE.match(value) or value.startswith(("|", ">"))
