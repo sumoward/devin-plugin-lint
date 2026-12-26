@@ -376,6 +376,8 @@ def test_quotes_values_devin_cli_cannot_read(tmp_path, line):
         "description:\n  - a",
         "description:\n- a",
         "description:\n  nested: value",
+        "description: [WIP] Review\n  more text",
+        "description: [review]\n\n  more text",
     ],
 )
 def test_errors_that_need_a_manual_fix_leave_the_file_alone(tmp_path, body):

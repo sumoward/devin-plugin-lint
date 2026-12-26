@@ -166,7 +166,8 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             is_text_key = key in ("name", "description") and value[0] in "[{"
             if TRAILING_RE.fullmatch(tail) and not is_text_key:
                 continue
-            report(number, unreadable, value[0] in "[{" and not spanned)
+            fixable = value[0] in "[{" and not spanned and not _continuation(lines, number + 1)
+            report(number, unreadable, fixable)
         elif value.startswith(("|", ">")) and BLOCK_HEADER_RE.fullmatch(value):
             block = number + 1
             while block < len(lines) and (not lines[block].strip() or lines[block].startswith((" ", "\t"))):
