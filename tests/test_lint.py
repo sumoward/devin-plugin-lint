@@ -493,3 +493,23 @@ def test_fix_keeps_a_trailing_nonbreaking_space_inside_the_quotes(tmp_path, comm
     assert main(["--fix", str(skill)]) == 0
     quoted = json.dumps(value, ensure_ascii=False)
     assert f"description: {quoted}{comment}\n" in skill.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'meta: &a\n  "open\nx: y: z"',
+        'meta: !!str\n  "open\nx: y: z"',
+        'meta:\n  -\n    "open\nx: y: z"',
+        'meta: &a "open\nx: y: z"',
+        'meta:\n  k: &a "open\nx: y: z"',
+        'meta:\n  - - "open\nx: y: z"',
+    ],
+)
+def test_fix_leaves_quoted_values_after_node_properties_alone(tmp_path, body):
+    skill = tmp_path / "SKILL.md"
+    content = f"---\nname: demo\n{body}\n---\n"
+    skill.write_text(content, encoding="utf-8")
+
+    assert main(["--fix", str(skill)]) == 0
+    assert skill.read_text(encoding="utf-8") == content

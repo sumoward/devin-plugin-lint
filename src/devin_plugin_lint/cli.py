@@ -27,7 +27,9 @@ FLOW_TOKEN_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[ \t\n]#[^\n]*|[
 TRAILING_RE = re.compile(r"[ \t]*(?:#.*)?")
 BLOCK_HEADER_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
 RESERVED_START_RE = re.compile(r"[`@%,\]}]|[-?:](?:[ \t]|$)|[&*](?:[ \t*&]|$)")
-NESTED_OPEN_RE = re.compile(r"""[ \t]*(?:-[ \t]+)?(?:[A-Za-z_][\w.-]*[ \t]*:[ \t]+)?(?=["'\[{])""")
+NESTED_OPEN_RE = re.compile(r"""[ \t]*(?:[-?][ \t]+)*(?:[A-Za-z_][\w.-]*[ \t]*:[ \t]+)?(?:[&!][^ \t]*[ \t]+)*(?=["'\[{])""")
+# A value made only of list markers, anchors and tags, so its text starts on a later line.
+NO_TEXT_RE = re.compile(r"(?:(?:[-?]|[&!][^ \t]*)(?:[ \t]+|$))*(?:#.*)?")
 PLAIN_OPEN_RE = re.compile(r"""([ \t]*)(-[ \t]+)?([^ \t#"'\[{&!-][^:]*?:(?=[ \t]|$)[ \t]*)?(.*)""")
 NON_STRING_VALUE_RE = re.compile(r"[ \t]*(?:-(?:[ \t]|$)|[^ \t\"'|>\[{][^#]*?:(?:[ \t]|$))")
 JSON_NAMES = {".mcp.json", "plugin.json", "hooks.json"}
@@ -153,7 +155,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
                 skip_to = number + rest[: _enclosed_length(rest) or 0].count("\n") + 1
                 continue
             indent, dash, key, value = PLAIN_OPEN_RE.fullmatch(line).groups()
-            if value and not value.startswith(("#", "&", "!")):
+            if not NO_TEXT_RE.fullmatch(value):
                 if key:
                     text_indent = len(indent) + len(dash or "")
                 else:
@@ -163,7 +165,15 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
         if not value.strip() or value.startswith("#"):
             continue
         seen_keys.add(key)
-        if not value.startswith(('"', "'", "[", "{")):
+        opener = NESTED_OPEN_RE.match(line) if value.startswith(("&", "!")) else None
+        if opener and line[opener.end()] in "\"'":
+            rest = "\n".join([line[opener.end() :], *lines[number + 1 :]])
+            length = _enclosed_length(rest)
+            if length is not None:
+                skip_to = number + rest[:length].count("\n") + 1
+                if TRAILING_RE.fullmatch(rest[length:].split("\n", 1)[0]):
+                    continue
+        if not value.startswith(('"', "'", "[", "{")) and not NO_TEXT_RE.fullmatch(value):
             text_indent = 0
         comment = INLINE_COMMENT_RE.search(value)
         scalar = value[: comment.start()] if comment else value
