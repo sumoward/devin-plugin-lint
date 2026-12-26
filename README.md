@@ -2,16 +2,24 @@
 
 Lint plugin files and fix common `SKILL.md` issues for **Devin CLI** compatibility. Requires Python 3.9 or later and has no runtime dependencies.
 
+Unofficial: not affiliated with or endorsed by Cognition.
+
 ## Install and run
 
 ```bash
-pipx install git+https://github.com/sumoward/devin-plugin-lint
+pipx install devin-plugin-lint
 devin-plugin-lint path/to/plugin
 devin-plugin-lint --fix path/to/plugin
 devin-plugin-lint path/to/plugin --json path/to/another-plugin
 ```
 
-If you install the package into your Python environment (e.g. `python -m pip install .` from a clone), you can also run `python -m devin_plugin_lint`. To use the bundled Devin skill, copy [its directory](skills/devin-plugin-lint) into your project's `.devin/skills/` and make sure the linter is installed on the machine running the skill.
+To install the latest version from GitHub instead:
+
+```bash
+pipx install git+https://github.com/sumoward/devin-plugin-lint
+```
+
+If you install the package into your Python environment (e.g. `python -m pip install .` from a clone), you can also run `python -m devin_plugin_lint`. To use the bundled Devin skill, copy [its directory](https://github.com/sumoward/devin-plugin-lint/tree/main/skills/devin-plugin-lint) into your project's `.devin/skills/` and make sure the linter is installed on the machine running the skill.
 
 Pass files, directories, or both; the default is the current directory. Directory scans look for `SKILL.md` (case-insensitive), `.mcp.json`, `plugin.json`, and `hooks.json`. They skip symlinks and prune `.git`, `node_modules`, `.venv`, `venv`, `__pycache__`, `dist`, and `build` below each requested directory. Explicit regular files are checked even if their names differ; in that case only the root-reference check applies. Explicit symlinks are rejected.
 
