@@ -4,11 +4,17 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
 
+from devin_plugin_lint import __version__
 from devin_plugin_lint.cli import lint_paths, main
+
+
+def test_package_version_matches_distribution_metadata():
+    assert __version__ == version("devin-plugin-lint")
 
 
 def test_detects_and_fixes_unquoted_colon_in_frontmatter(tmp_path: Path):
