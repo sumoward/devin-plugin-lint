@@ -13,14 +13,21 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-FRONTMATTER_START_RE = re.compile(r"\A\ufeff?---(?=[ \t\r\n]|\Z)")
-FRONTMATTER_OPEN_RE = re.compile(r"\A\ufeff?---[ \t]*(?:\r\n?|\n)")
+FRONTMATTER_START_RE = re.compile(r"\A\ufeff?[ \t\r\n]*---(?=[ \t\r\n]|\Z)")
+FRONTMATTER_OPEN_RE = re.compile(r"\A\ufeff?[ \t\r\n]*---[ \t]*(?:\r\n?|\n)")
 FRONTMATTER_CLOSE_RE = re.compile(r"(?<=[\r\n])---[ \t]*(?:\r\n?|\n|\Z)")
 LINE_END_RE = re.compile(r"(\r\n?|\n)")
-KV_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]+(.+?)[ \t]*$")
+KV_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]+(.+?)[ \t]*$")
+EMPTY_KEY_RE = re.compile(r"^(name|description)[ \t]*:[ \t]*(?:#.*)?$")
 CLAUDE_ROOT_RE = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT\b")
 UNQUOTED_COLON_RE = re.compile(r":(?:[ \t]|$)")
 INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+QUOTED_RES = {'"': re.compile(r'"(?:[^"\\]|\\.)*"', re.S), "'": re.compile(r"'(?:[^']|'')*'")}
+FLOW_TOKEN_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[ \t\n]#[^\n]*|[\[\]{}]""")
+TRAILING_RE = re.compile(r"[ \t]*(?:#.*)?")
+BLOCK_HEADER_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
+RESERVED_START_RE = re.compile(r"[`@%,\]}]|[-?:](?:[ \t]|$)|[&*](?:[ \t*&]|$)")
+NON_STRING_VALUE_RE = re.compile(r"[ \t]*(?:-(?:[ \t]|$)|[^ \t\"'|>\[{][^#]*?:(?:[ \t]|$))")
 JSON_NAMES = {".mcp.json", "plugin.json", "hooks.json"}
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}
 
@@ -44,6 +51,33 @@ class ScanResult:
 
 def _operational_error(path: Path, message: str) -> Finding:
     return Finding(str(path), 1, "DPL000", "error", message)
+
+
+def _continuation(lines: list[str], start: int) -> list[str]:
+    """Return the indented lines that continue the value on the line before ``start``."""
+    found = []
+    for line in lines[start:]:
+        if line.strip() and not line.startswith((" ", "\t")):
+            break
+        if line.strip() and not line.lstrip().startswith("#"):
+            found.append(line)
+    return found
+
+
+def _enclosed_length(text: str) -> int | None:
+    """Return the length of the quoted scalar or flow collection opening ``text``, if it closes."""
+    if text[0] in QUOTED_RES:
+        match = QUOTED_RES[text[0]].match(text)
+        return match.end() if match else None
+    depth = 0
+    for token in FLOW_TOKEN_RE.finditer(text):
+        if token.group() in ("[", "{"):
+            depth += 1
+        elif token.group() in ("]", "}"):
+            depth -= 1
+            if not depth:
+                return token.end()
+    return None
 
 
 def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[Finding], str]:
@@ -82,9 +116,28 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
         return findings, text
 
     fm_parts = LINE_END_RE.split(text[opening.end() : closing.start()])
+    lines = fm_parts[0::2]
+    first_line = len(LINE_END_RE.findall(text[: opening.end()])) + 1
     seen_keys: set[str] = set()
-    for idx in range(0, len(fm_parts), 2):
-        line = fm_parts[idx]
+    skip_to = 0
+
+    def report(number: int, message: str, fixable: bool) -> None:
+        findings.append(Finding(str(path), first_line + number, "DPL003", "error", message, fixable))
+
+    for number, line in enumerate(lines):
+        if number < skip_to:
+            continue
+        empty = EMPTY_KEY_RE.fullmatch(line)
+        if empty:
+            key = empty.group(1)
+            nested = _continuation(lines, number + 1)
+            if not nested and number + 1 < len(lines) and lines[number + 1].startswith("- "):
+                nested = [lines[number + 1]]
+            if nested:
+                seen_keys.add(key)
+                if NON_STRING_VALUE_RE.match(nested[0]):
+                    report(number, f"YAML reads frontmatter '{key}:' as a list or mapping instead of text", False)
+            continue
         kv = KV_LINE_RE.fullmatch(line)
         if not kv:
             continue
@@ -92,24 +145,46 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
         if not value.strip() or value.startswith("#"):
             continue
         seen_keys.add(key)
-        if value.startswith(('"', "'", "[", "{", "|", ">", "&", "*", "!")):
-            continue
         comment = INLINE_COMMENT_RE.search(value)
         scalar = value[: comment.start()] if comment else value
-        if UNQUOTED_COLON_RE.search(scalar):
-            findings.append(
-                Finding(
-                    file=str(path),
-                    line=idx // 2 + 2,
-                    code="DPL003",
-                    severity="error",
-                    message=f"Unquoted ': ' in YAML frontmatter '{key}:' can prevent Devin CLI from loading this skill",
-                    fixable=True,
-                )
-            )
-            if apply_fix:
-                start = kv.start(2)
-                fm_parts[idx] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
+        unreadable = f"YAML cannot read frontmatter '{key}:' as written, so Devin CLI may not load this skill"
+
+        if value.startswith(('"', "'", "[", "{")):
+            rest = "\n".join([value, *lines[number + 1 :]])
+            length = _enclosed_length(rest)
+            if length is None:
+                report(number, unreadable, False)
+                continue
+            spanned = rest[:length].count("\n")
+            skip_to = number + spanned + 1
+            tail = rest[length:].split("\n", 1)[0]
+            is_text_key = key in ("name", "description") and value[0] in "[{"
+            if TRAILING_RE.fullmatch(tail) and not is_text_key:
+                continue
+            report(number, unreadable, value[0] in "[{" and not spanned)
+        elif value.startswith(("|", ">")) and BLOCK_HEADER_RE.fullmatch(value):
+            continue
+        else:
+            reserved = RESERVED_START_RE.match(value) or value.startswith(("|", ">"))
+            if not reserved and value.startswith(("&", "*", "!")):
+                continue
+            continued = _continuation(lines, number + 1)
+            if reserved:
+                message = unreadable
+            elif UNQUOTED_COLON_RE.search(scalar):
+                message = f"Unquoted ': ' in YAML frontmatter '{key}:' can prevent Devin CLI from loading this skill"
+            elif any(UNQUOTED_COLON_RE.search(INLINE_COMMENT_RE.split(more)[0]) for more in continued):
+                report(number, f"Unquoted ': ' in a continuation line of YAML frontmatter '{key}:'", False)
+                continue
+            else:
+                continue
+            report(number, message, not continued)
+            if continued:
+                continue
+
+        if apply_fix and findings[-1].fixable:
+            start = kv.start(2)
+            fm_parts[number * 2] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
 
     for required in ("name", "description"):
         if required not in seen_keys:

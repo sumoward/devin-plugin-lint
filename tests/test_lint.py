@@ -334,3 +334,92 @@ def test_empty_scan_reports_zero_target_files(tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {
         "findings": [], "error_count": 0, "fixed_files": [], "scanned_files": 0,
     }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "argument-hint: [file] [flags]",
+        "description: [WIP] Review code",
+        "description: {draft} Review code",
+        "description: [review]",
+        "description: `code` helper",
+        "description: @team helper",
+        "description: **Bold** helper",
+        "description: - item",
+        "description: | helper",
+        "description : Helper: runs",
+    ],
+)
+def test_quotes_values_devin_cli_cannot_read(tmp_path, line):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"---\nname: demo\n{line}\n---\n", encoding="utf-8")
+
+    findings, _ = lint_paths([skill])
+    assert [(f.code, f.line, f.fixable) for f in findings if f.code == "DPL003"] == [("DPL003", 3, True)]
+    assert main(["--fix", str(skill)]) == 0
+    key, _, value = line.partition(":")
+    assert f"{key}: {json.dumps(value.strip())}\n" in skill.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'description: "Review" the code',
+        "description: 'don't stop'",
+        'description: "never closed',
+        "description: d\nmeta: [a,",
+        "description: Use this: when\n  the thing continues",
+        "description: a: b\n\n  more",
+        "description: `code` helper\n  continued",
+        "description: starts here\n  then: more",
+        "description:\n  - a",
+        "description:\n- a",
+        "description:\n  nested: value",
+    ],
+)
+def test_errors_that_need_a_manual_fix_leave_the_file_alone(tmp_path, body):
+    skill = tmp_path / "SKILL.md"
+    original = f"---\nname: demo\n{body}\n---\n".encode("utf-8")
+    skill.write_bytes(original)
+
+    findings, fixed = lint_paths([skill], apply_fix=True)
+    assert [(f.code, f.fixable) for f in findings] == [("DPL003", False)]
+    assert fixed == []
+    assert skill.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'description: "starts here\nnote: see: this"',
+        "description: 'it''s here\nnote: see: this' # ok: then",
+        "description: d\nmeta: [a,\n  b]",
+        "description: d\nargument-hint: [file]",
+        'description: d\nallowed-tools: [Read, "Bash(a: ]b)"] # note: x',
+        "description: |\n  Use: this",
+        "description: >-\n  Use: this",
+        "description:\n  A plain value on the next line",
+        "description: &anchor hello",
+        "description: !tag: x",
+        "description: starts here\n  # comment: ignored",
+        "description: d\nmetadata:\n  key: value",
+    ],
+)
+def test_accepts_values_devin_cli_loads(tmp_path, body):
+    skill = tmp_path / "SKILL.md"
+    original = f"---\nname: demo\n{body}\n---\n".encode("utf-8")
+    skill.write_bytes(original)
+
+    assert lint_paths([skill], apply_fix=True) == ([], [])
+    assert skill.read_bytes() == original
+
+
+def test_checks_frontmatter_after_leading_blank_lines(tmp_path):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text("\n  \n---\nname: demo\ndescription: Foo: bar\n---\n", encoding="utf-8")
+
+    findings, _ = lint_paths([skill])
+    assert [(f.code, f.line) for f in findings] == [("DPL003", 5)]
+    assert main(["--fix", str(skill)]) == 0
+    assert skill.read_text(encoding="utf-8") == '\n  \n---\nname: demo\ndescription: "Foo: bar"\n---\n'
