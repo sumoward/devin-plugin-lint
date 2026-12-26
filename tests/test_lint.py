@@ -482,3 +482,14 @@ def test_quote_inside_scalar_text_does_not_hide_later_errors(tmp_path, body):
     findings, _ = lint_paths([skill])
     lines = body.split("\n")
     assert ("DPL003", lines.index("other: a: b") + 3) in [(f.code, f.line) for f in findings]
+
+
+@pytest.mark.parametrize("comment", ["", "  # note"])
+def test_fix_keeps_a_trailing_nonbreaking_space_inside_the_quotes(tmp_path, comment):
+    skill = tmp_path / "SKILL.md"
+    value = "[WIP] Review\u00a0"
+    skill.write_text(f"---\nname: demo\ndescription: {value}{comment}\n---\n", encoding="utf-8")
+
+    assert main(["--fix", str(skill)]) == 0
+    quoted = json.dumps(value, ensure_ascii=False)
+    assert f"description: {quoted}{comment}\n" in skill.read_text(encoding="utf-8")

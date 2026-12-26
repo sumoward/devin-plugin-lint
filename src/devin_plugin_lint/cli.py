@@ -207,7 +207,7 @@ def _lint_skill_markdown(path: Path, text: str, apply_fix: bool) -> tuple[list[F
             if value.startswith(("[", "{")):
                 # A " #" inside a quoted item is text, not the start of a comment.
                 hashes = (t.start() for t in FLOW_TOKEN_RE.finditer(value) if t.group()[0] in " \t")
-                scalar = value[: next(hashes, len(value))].rstrip()
+                scalar = value[: next(hashes, len(value))].rstrip(" \t")
             start = kv.start(2)
             fm_parts[number * 2] = line[:start] + json.dumps(scalar, ensure_ascii=False) + line[start + len(scalar) :]
 
