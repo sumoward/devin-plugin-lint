@@ -449,3 +449,15 @@ def test_quote_inside_block_scalar_does_not_hide_later_errors(tmp_path):
 
     findings, _ = lint_paths([skill])
     assert [(f.code, f.line) for f in findings] == [("DPL003", 5)]
+
+
+@pytest.mark.parametrize(
+    "value, comment",
+    [('[a, "issue #12"] here', ""), ('["fix #12"]', ""), ("{'a #b': 1}", "  # note"), ("[WIP] Fix", " # 12")],
+)
+def test_fix_keeps_hashes_inside_quoted_items(tmp_path, value, comment):
+    skill = tmp_path / "SKILL.md"
+    skill.write_text(f"---\nname: demo\ndescription: {value}{comment}\n---\n", encoding="utf-8")
+
+    assert main(["--fix", str(skill)]) == 0
+    assert f"description: {json.dumps(value)}{comment}\n" in skill.read_text(encoding="utf-8")
