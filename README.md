@@ -22,7 +22,7 @@ Pass files, directories, or both; the default is the current directory. Director
 | `DPL000` | error | No | Cannot access, read as UTF-8, or fix a path safely |
 | `DPL001` | error | Yes | Leading UTF-8 BOM in a skill |
 | `DPL002` | error | No | Malformed frontmatter delimiters; a skill without frontmatter is allowed |
-| `DPL003` | error | Yes | Unquoted `: ` in a simple frontmatter scalar |
+| `DPL003` | error | Some | A frontmatter value YAML cannot read as intended, such as an unquoted `: `, `[file] [flags]`, a leading backtick or `**`, or an unclosed quote |
 | `DPL004` | warning | No | Missing recommended `name` or `description` in existing frontmatter |
 | `DPL005` | warning | No | Claude plugin root reference; review whether Devin supports it in context |
 | `DPL006` | error | No | Invalid JSON in `.mcp.json`, `plugin.json`, or `hooks.json` |
@@ -33,5 +33,5 @@ Devin supports Claude plugin root references in hook commands and braced referen
 
 - Exit **0** if there are no errors (including warnings only or no files found), **1** if any errors remain, and **2** for incorrect command-line arguments.
 - `--json` emits `findings`, `error_count`, `fixed_files`, and `scanned_files` (unique target files the scan attempted to read).
-- By default, no files change. `--fix` removes a skill's leading BOM and quotes simple scalars without changing inline comments or line endings. Fixes replace files atomically; undecodable files are left untouched.
+- By default, no files change. `--fix` removes a skill's leading BOM and quotes single-line values without changing inline comments or line endings. Values spanning several lines and broken quotes are reported as `MANUAL` and left as they are. Fixes replace files atomically; undecodable files are left untouched.
 - With `--fix`, findings and the exit status are based on a fresh scan, including any operational errors from applying fixes. The output separately lists the files changed. Review the diff before committing.
