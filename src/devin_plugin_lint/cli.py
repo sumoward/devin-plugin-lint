@@ -27,7 +27,11 @@ FLOW_TOKEN_RE = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[ \t\n]#[^\n]*|[
 TRAILING_RE = re.compile(r"[ \t]*(?:#.*)?")
 BLOCK_HEADER_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
 RESERVED_START_RE = re.compile(r"[`@%,\]}]|[-?:](?:[ \t]|$)|[&*](?:[ \t*&]|$)")
-NESTED_OPEN_RE = re.compile(r"""[ \t]*(?:[-?][ \t]+)*(?:[A-Za-z_][\w.-]*[ \t]*:[ \t]+)?(?:[&!][^ \t]*[ \t]+)*(?=["'\[{])""")
+NESTED_OPEN_RE = re.compile(
+    r"""[ \t]*(?:[-?][ \t]+)*(?:[&!][^ \t]*[ \t]+)*"""
+    r"""(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^ \t#"'\[{&!|>-](?:[^:]|:(?![ \t]))*?)[ \t]*:[ \t]+)?"""
+    r"""(?:[&!][^ \t]*[ \t]+)*(?=["'\[{])"""
+)
 # A value made only of list markers, anchors and tags, so its text starts on a later line.
 NO_TEXT_RE = re.compile(r"(?:(?:[-?]|[&!][^ \t]*)(?:[ \t]+|$))*(?:#.*)?")
 PLAIN_OPEN_RE = re.compile(r"""([ \t]*)(-[ \t]+)?([^ \t#"'\[{&!-][^:]*?:(?=[ \t]|$)[ \t]*)?(.*)""")
