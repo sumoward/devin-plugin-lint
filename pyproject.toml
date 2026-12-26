@@ -9,7 +9,7 @@ description = "Lint plugin files and optionally fix SKILL.md files for Devin CLI
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
-authors = [{name = "Brian Ward", email = "brian.g.ward@gmail.com"}]
+authors = [{name = "sumoward"}]
 
 [project.scripts]
 devin-plugin-lint = "devin_plugin_lint.cli:main"
