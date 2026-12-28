@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,11 +8,16 @@ version = "0.1.1"
 description = "Lint plugin files and optionally fix SKILL.md files for Devin CLI compatibility"
 readme = "README.md"
 requires-python = ">=3.9"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{name = "sumoward"}]
 
 [project.scripts]
 devin-plugin-lint = "devin_plugin_lint.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/sumoward/devin-plugin-lint"
+Issues = "https://github.com/sumoward/devin-plugin-lint/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8.0"]
